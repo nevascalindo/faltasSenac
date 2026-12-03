@@ -1,8 +1,13 @@
 // ==UserScript==
-// @name         Senac - Painel de Faltas por Fase (estilo Pila)
+// @name         Senac - Painel de Faltas por Fase
 // @namespace    local.senac.faltas
-// @version      3.0
+// @version      3.1
 // @description  Mostra faltas, limite e faltas restantes de cada matéria, separado por fase, no Portal do Aluno.
+// @author       nevascaaw
+// @homepageURL  https://github.com/nevascalindo/faltasSenac
+// @supportURL   https://github.com/nevascalindo/faltasSenac/issues
+// @updateURL    https://raw.githubusercontent.com/nevascalindo/faltasSenac/main/senac-faltas.user.js
+// @downloadURL  https://raw.githubusercontent.com/nevascalindo/faltasSenac/main/senac-faltas.user.js
 // @match        https://cloud.plataforma.senac.br/*
 // @run-at       document-start
 // @grant        none
