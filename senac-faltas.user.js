@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Senac - Painel de Faltas por Fase
 // @namespace    local.senac.faltas
-// @version      3.1
+// @version      3.3
 // @description  Mostra faltas, limite e faltas restantes de cada matéria, separado por fase, no Portal do Aluno.
 // @author       nevascaaw
 // @homepageURL  https://github.com/nevascalindo/faltasSenac
@@ -22,18 +22,34 @@
   const PILA_URL = 'https://opila.com.br';
   const NOME_MANUAL = ''; // opcional: se a detecção automática falhar, escreva seu nome aqui
   const NAME_KEY = 'senac_faltas_nome_v1';
-  const USER_URL = /(aluno|usuario|perfil|pessoa|login|autentic|conta|dadospessoais)/i;
   let nomeAtual = '';
   let titleEl = null;
 
   // ---------- captura dos dados (usa a requisição que o próprio portal já faz) ----------
   function handle(data) {
     if (!data || !data.ofertasDoDiario) return;
-    try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), data }));
-    } catch (e) {}
     buscarNome();
+    const sig = sigOf(data);
+    try {
+      const prev = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+      if (prev && prev.sig && prev.sig !== sig) { // outra conta/matrícula: o nome antigo não vale mais
+        nomeAtual = '';
+        try { localStorage.removeItem(NAME_KEY); } catch (e) {}
+        openKeys = null;
+        updateTitle();
+        buscarNome();
+      }
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), sig, data }));
+    } catch (e) {}
     render(data, Date.now());
+  }
+
+  // identifica de quem são os dados (turma + matrícula do aluno)
+  function sigOf(data) {
+    try {
+      const u = data.ofertasDoDiario.flatMap(o => o.unidadesCurricularesDaOferta)[0];
+      return data.id + ':' + (u && u.matriculaPorUnidadeCurricularId);
+    } catch (e) { return ''; }
   }
 
   const origFetch = window.fetch;
@@ -42,7 +58,7 @@
     try {
       const u = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
       if (u.includes(ENDPOINT)) p.then(r => r.clone().json()).then(handle).catch(() => {});
-      else if (!nomeAtual && USER_URL.test(u)) p.then(r => r.clone().json()).then(scanResp).catch(() => {});
+      else if (u.includes('/api/')) p.then(r => r.clone().json()).then(d => scanResp(d, u)).catch(() => {});
     } catch (e) {}
     return p;
   };
@@ -58,7 +74,7 @@
       try {
         const u = String(this._senacUrl);
         if (u.includes(ENDPOINT)) handle(JSON.parse(this.responseText));
-        else if (!nomeAtual && USER_URL.test(u)) scanResp(JSON.parse(this.responseText));
+        else if (u.includes('/api/')) scanResp(JSON.parse(this.responseText), u);
       } catch (e) {}
     });
     return origSend.apply(this, args);
@@ -80,8 +96,10 @@
   // Tudo é lido localmente no seu navegador (storage do portal e respostas que o portal já recebe).
   // Nada é enviado para fora.
   const STRONG = /^(nomecompleto|nomealuno|nomedoaluno|nomeusuario|nomepessoa|fullname|full_name|displayname|given_name|unique_name|name)$/i;
+  const STRICT = /^(nomecompleto|nomealuno|nomedoaluno|fullname|full_name|displayname|given_name)$/i; // só chaves que são do aluno
   const WEAK = /^(nome|nomesocial)$/i;
   const USERISH = /^(email|e-mail|cpf|matricula|login|usuario|username|perfil|perfis|roles|sub)$/i;
+  const PARENT_USER = /^(usuario|aluno|pessoa|perfil|user|me|logado|identidade)$/i;
   const JWT_RE = /^eyJ[\w-]+\.[\w-]+\.[\w-]*$/;
 
   function jwtClaims(t) {
@@ -94,20 +112,24 @@
 
   const okName = v => typeof v === 'string' && /^[\p{L}][\p{L}'’. -]{1,80}$/u.test(v.trim()) && !v.includes('@');
 
-  function findName(o, d = 0) {
+  // strict = true: usado nas respostas de API em geral (evita pegar nome de professor etc.)
+  function findName(o, d = 0, pk = '', strict = false) {
     if (!o || typeof o !== 'object' || d > 4) return '';
     if (Array.isArray(o)) {
-      for (const x of o.slice(0, 5)) { const r = findName(x, d + 1); if (r) return r; }
+      if (strict) return '';
+      for (const x of o.slice(0, 5)) { const r = findName(x, d + 1, pk, strict); if (r) return r; }
       return '';
     }
     const keys = Object.keys(o);
     for (const k of keys) {
       const v = o[k];
-      if (typeof v === 'string' && JWT_RE.test(v)) { const c = jwtClaims(v); const r = c && findName(c, d + 1); if (r) return r; }
+      if (typeof v === 'string' && JWT_RE.test(v)) { const c = jwtClaims(v); const r = c && findName(c, d + 1, '', strict); if (r) return r; }
     }
-    for (const k of keys) if (STRONG.test(k) && okName(o[k])) return o[k];
-    if (keys.some(k => USERISH.test(k))) for (const k of keys) if (WEAK.test(k) && okName(o[k])) return o[k];
-    for (const k of keys) { const r = findName(o[k], d + 1); if (r) return r; }
+    const strongRe = strict ? STRICT : STRONG;
+    for (const k of keys) if (strongRe.test(k) && okName(o[k])) return o[k];
+    const weakOk = PARENT_USER.test(pk) || (!strict && keys.some(k => USERISH.test(k)));
+    if (weakOk) for (const k of keys) if (WEAK.test(k) && okName(o[k])) return o[k];
+    for (const k of keys) { const r = findName(o[k], d + 1, k, strict); if (r) return r; }
     return '';
   }
 
@@ -120,16 +142,21 @@
     if (titleEl) titleEl.textContent = nomeAtual ? 'Olá, ' + nomeAtual + ' 👋' : 'Faltas';
   }
 
-  function setNome(raw, origem) {
+  // limpar = true: se o nome mudou, descarta também os dados salvos da conta anterior
+  function setNome(raw, origem, limpar = true) {
     const n = firstName(raw);
     if (!n || n === nomeAtual) return;
+    const trocou = !!nomeAtual; // já havia outro nome salvo = trocou de conta
     nomeAtual = n;
+    if (trocou && limpar) limparDados();
     try { localStorage.setItem(NAME_KEY, n); } catch (e) {}
     updateTitle();
-    console.info('[Faltas] nome encontrado em: ' + origem);
+    console.info('[Faltas] nome atualizado a partir de: ' + origem);
   }
 
+  // junta candidatos de todo o storage; token (JWT) tem prioridade, pois é renovado a cada login
   function scanStorage() {
+    const cands = [];
     for (const st of [localStorage, sessionStorage]) {
       try {
         for (let i = 0; i < st.length; i++) {
@@ -137,26 +164,42 @@
           if (k === CACHE_KEY || k === NAME_KEY) continue;
           const v = st.getItem(k);
           if (!v) continue;
-          let r = '';
-          if (JWT_RE.test(v)) { const c = jwtClaims(v); r = c ? findName(c) : ''; }
-          else if (v[0] === '{' || v[0] === '[') { try { r = findName(JSON.parse(v)); } catch (e) {} }
-          if (r) { setNome(r, 'storage "' + k + '"'); return true; }
+          let r = '', jwt = false;
+          if (JWT_RE.test(v)) { const c = jwtClaims(v); r = c ? findName(c) : ''; jwt = true; }
+          else if (v[0] === '{' || v[0] === '[') {
+            try {
+              const j = JSON.parse(v);
+              r = findName(j);
+              jwt = !!r && JSON.stringify(j).match(/eyJ[\w-]+\.[\w-]+\./) !== null;
+            } catch (e) {}
+          }
+          if (r) cands.push({ r, k: st === localStorage ? 'local:' + k : 'session:' + k, jwt });
         }
       } catch (e) {}
     }
-    return false;
+    if (!cands.length) return false;
+    const best = cands.find(c => c.jwt) || cands[0];
+    setNome(best.r, 'storage "' + best.k + '"');
+    return true;
   }
 
-  function scanResp(data) {
-    if (nomeAtual) return;
-    const r = findName(data);
-    if (r) setNome(r, 'resposta da API');
+  // respostas de API que o portal recebe (login, perfil...). Sempre atualiza, sem apagar o diário.
+  function scanResp(data, url) {
+    const r = findName(data, 0, '', true);
+    if (r) setNome(r, 'API ' + String(url).split('?')[0].slice(-60), false);
   }
 
   function buscarNome() {
     if (NOME_MANUAL) return setNome(NOME_MANUAL, 'NOME_MANUAL');
-    if (nomeAtual) return;
-    scanStorage();
+    scanStorage(); // sempre reescaneia: se o login mudou, o nome muda junto
+  }
+
+  // apaga os dados salvos da conta anterior
+  function limparDados() {
+    try { localStorage.removeItem(CACHE_KEY); } catch (e) {}
+    lastData = null;
+    openKeys = null;
+    if (content) showEmpty();
   }
 
   // ---------- helpers ----------
@@ -340,7 +383,8 @@
         <div class="top">
           ${LOGO(36)}
           <div class="tt"><div class="title">Faltas</div><div class="stamp"></div></div>
-          <button class="x" title="Fechar" aria-label="Fechar">✕</button>
+          <button class="x rst" title="Limpar dados salvos (trocou de conta?)" aria-label="Limpar dados salvos">↻</button>
+          <button class="x cls" title="Fechar" aria-label="Fechar">✕</button>
         </div>
         <div class="scroll content"></div>
         <div class="foot">
@@ -361,7 +405,14 @@
       if (open && lastData) render(lastData, lastAt); // replay das animações ao abrir
     };
     fab.addEventListener('click', () => setOpen(!panel.classList.contains('open')));
-    root.querySelector('.x').addEventListener('click', () => setOpen(false));
+    root.querySelector('.cls').addEventListener('click', () => setOpen(false));
+    root.querySelector('.rst').addEventListener('click', () => {
+      limparDados();
+      nomeAtual = '';
+      try { localStorage.removeItem(NAME_KEY); } catch (e) {}
+      updateTitle();
+      buscarNome();
+    });
     document.addEventListener('keydown', e => { if (e.key === 'Escape') setOpen(false); });
 
     content.addEventListener('click', e => {
